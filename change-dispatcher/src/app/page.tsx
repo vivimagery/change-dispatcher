@@ -3,7 +3,8 @@
 import { db } from "@/lib/db";
 import { type AppSchema } from "@/instant.schema";
 import { id, InstaQLEntity } from "@instantdb/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { GoogleOAuthProvider, GoogleLogin } from "@react-oauth/google";
 import {
   Chart,
   LineElement,
@@ -262,9 +263,172 @@ function formatMonth(absMonth: number, showYear = false): string {
 // ── Tab type ──
 type Tab = "checkin" | "tools" | "friends" | "analyze";
 
+// ── Auth: Login Screen ──
+
+const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
+const GOOGLE_CLIENT_NAME = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_NAME;
+
+function Login() {
+  const [sentEmail, setSentEmail] = useState("");
+  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const [sending, setSending] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [nonce] = useState(() => crypto.randomUUID());
+
+  const handleSendCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSending(true);
+    try {
+      await db.auth.sendMagicCode({ email });
+      setSentEmail(email);
+    } catch (err: any) {
+      setError(err.body?.message || "Не удалось отправить код");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleVerifyCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setVerifying(true);
+    try {
+      await db.auth.signInWithMagicCode({ email: sentEmail, code });
+    } catch (err: any) {
+      setCode("");
+      setError(err.body?.message || "Неверный код");
+      setVerifying(false);
+    }
+  };
+
+  const googleButton = GOOGLE_CLIENT_ID && GOOGLE_CLIENT_NAME ? (
+    <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
+      <div className="flex justify-center">
+        <GoogleLogin
+          nonce={nonce}
+          onError={() => setError("Не удалось войти через Google")}
+          onSuccess={({ credential }) => {
+            if (!credential) return;
+            db.auth
+              .signInWithIdToken({
+                clientName: GOOGLE_CLIENT_NAME!,
+                idToken: credential,
+                nonce,
+              })
+              .catch((err: any) => {
+                setError(err.body?.message || "Ошибка входа через Google");
+              });
+          }}
+        />
+      </div>
+    </GoogleOAuthProvider>
+  ) : null;
+
+  return (
+    <div className="flex items-center justify-center min-h-screen bg-bg px-4">
+      <div className="w-full max-w-[400px]">
+        <div className="text-center mb-8">
+          <h1 className="text-[28px] font-bold tracking-tight mb-2">
+            Change Dispatcher
+          </h1>
+          <p className="text-fg2 text-sm">
+            Войдите, чтобы управлять изменениями
+          </p>
+        </div>
+
+        {!sentEmail ? (
+          <div className="space-y-4">
+            {googleButton && (
+              <>
+                {googleButton}
+                <div className="flex items-center gap-3 my-2">
+                  <div className="flex-1 h-px bg-border-c" />
+                  <span className="text-fg2 text-xs uppercase tracking-wide">или</span>
+                  <div className="flex-1 h-px bg-border-c" />
+                </div>
+              </>
+            )}
+            <form onSubmit={handleSendCode} className="space-y-4">
+              <div>
+                <label className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-2 block">
+                  Email
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  required
+                  autoFocus={!googleButton}
+                  className="w-full py-3.5 px-4 rounded-xl border border-border-c bg-bg2 text-fg text-base outline-none"
+                />
+              </div>
+              {error && (
+                <div className="text-red text-sm">{error}</div>
+              )}
+              <button
+                type="submit"
+                disabled={sending}
+                className="w-full p-4 rounded-[14px] border-none bg-accent text-white text-base font-semibold cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {sending ? "Отправка..." : "Получить код"}
+              </button>
+            </form>
+          </div>
+        ) : (
+          <form onSubmit={handleVerifyCode} className="space-y-4">
+            <p className="text-fg2 text-sm text-center">
+              Код отправлен на <strong className="text-fg">{sentEmail}</strong>
+            </p>
+            <div>
+              <label className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-2 block">
+                Код подтверждения
+              </label>
+              <input
+                type="text"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                placeholder="123456"
+                required
+                autoFocus
+                className="w-full py-3.5 px-4 rounded-xl border border-border-c bg-bg2 text-fg text-base outline-none text-center text-xl tracking-[0.3em]"
+              />
+            </div>
+            {error && (
+              <div className="text-red text-sm">{error}</div>
+            )}
+            <button
+              type="submit"
+              disabled={verifying}
+              className="w-full p-4 rounded-[14px] border-none bg-accent text-white text-base font-semibold cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {verifying ? "Проверка..." : "Войти"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSentEmail("");
+                setCode("");
+                setError("");
+              }}
+              className="w-full p-3 rounded-[14px] border-none bg-transparent text-fg2 text-sm cursor-pointer"
+            >
+              Другой email
+            </button>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ── Main App ──
 
 export default function App() {
+  const { isLoading: authLoading, user, error: authError } = db.useAuth();
   const { isLoading, error, data } = db.useQuery({
     changes: { $: { order: { createdAt: "desc" } } },
     settings: {},
@@ -273,12 +437,22 @@ export default function App() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
 
-  if (isLoading) {
+  if (authLoading || isLoading) {
     return (
       <div className="flex items-center justify-center min-h-screen bg-bg">
         <div className="text-fg2 text-lg">Загрузка...</div>
       </div>
     );
+  }
+  if (authError) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-bg">
+        <div className="text-red p-4">Ошибка: {authError.message}</div>
+      </div>
+    );
+  }
+  if (!user) {
+    return <Login />;
   }
   if (error) {
     return (
@@ -315,6 +489,7 @@ export default function App() {
       <ChangeForm
         change={editChange}
         onClose={closeForm}
+        userId={user.id}
       />
     );
   }
@@ -327,6 +502,7 @@ export default function App() {
             changes={changes}
             onAdd={openAdd}
             onEdit={openEdit}
+            userEmail={user.email ?? ""}
           />
         )}
         {activeTab === "tools" && <PlaceholderScreen title="Инструменты" icon="&#9881;" sub="Инструменты для работы с изменениями" />}
@@ -336,6 +512,7 @@ export default function App() {
             changes={changes}
             battery={battery}
             batterySettingId={batterySetting?.id}
+            userId={user.id}
           />
         )}
       </div>
@@ -350,17 +527,26 @@ function CheckInScreen({
   changes,
   onAdd,
   onEdit,
+  userEmail,
 }: {
   changes: Change[];
   onAdd: () => void;
   onEdit: (id: string) => void;
+  userEmail: string;
 }) {
   return (
     <>
-      <div className="py-4 flex items-center gap-3">
+      <div className="py-4 flex items-center justify-between">
         <h1 className="text-[28px] font-bold tracking-tight">
           Change Dispatcher
         </h1>
+        <button
+          onClick={() => db.auth.signOut()}
+          className="text-fg2 text-xs border border-border-c rounded-lg px-3 py-1.5 bg-transparent cursor-pointer hover:opacity-70 transition-opacity"
+          title={userEmail}
+        >
+          Выйти
+        </button>
       </div>
 
       <div className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-3 mt-6">
@@ -411,10 +597,12 @@ function AnalyzeScreen({
   changes,
   battery,
   batterySettingId,
+  userId,
 }: {
   changes: Change[];
   battery: number;
   batterySettingId?: string;
+  userId: string;
 }) {
   return (
     <>
@@ -435,6 +623,7 @@ function AnalyzeScreen({
           changes={changes}
           battery={battery}
           batterySettingId={batterySettingId}
+          userId={userId}
         />
       )}
     </>
@@ -501,10 +690,12 @@ function DispatcherSection({
   changes,
   battery,
   batterySettingId,
+  userId,
 }: {
   changes: Change[];
   battery: number;
   batterySettingId?: string;
+  userId: string;
 }) {
   const updateBattery = useCallback(
     (val: number) => {
@@ -514,11 +705,13 @@ function DispatcherSection({
         );
       } else {
         db.transact(
-          db.tx.settings[id()].update({ key: "battery", value: val })
+          db.tx.settings[id()]
+            .update({ key: "battery", value: val })
+            .link({ owner: userId })
         );
       }
     },
-    [batterySettingId]
+    [batterySettingId, userId]
   );
 
   const batteryColor =
@@ -877,9 +1070,11 @@ function StatCard({
 function ChangeForm({
   change,
   onClose,
+  userId,
 }: {
   change?: Change;
   onClose: () => void;
+  userId: string;
 }) {
   const [name, setName] = useState(change?.name ?? "");
   const [changeType, setChangeType] = useState(change?.changeType ?? "");
@@ -945,14 +1140,16 @@ function ChangeForm({
       );
     } else {
       db.transact(
-        db.tx.changes[id()].update({
-          name: name.trim(),
-          changeType,
-          energyType: energyType || "green",
-          date,
-          ...cbesFields,
-          createdAt: Date.now(),
-        })
+        db.tx.changes[id()]
+          .update({
+            name: name.trim(),
+            changeType,
+            energyType: energyType || "green",
+            date,
+            ...cbesFields,
+            createdAt: Date.now(),
+          })
+          .link({ owner: userId })
       );
     }
     onClose();

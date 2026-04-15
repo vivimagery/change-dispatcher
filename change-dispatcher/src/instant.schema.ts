@@ -44,6 +44,30 @@ const _schema = i.schema({
         label: "linkedGuestUsers",
       },
     },
+    changeOwner: {
+      forward: {
+        on: "changes",
+        has: "one",
+        label: "owner",
+      },
+      reverse: {
+        on: "$users",
+        has: "many",
+        label: "changes",
+      },
+    },
+    settingOwner: {
+      forward: {
+        on: "settings",
+        has: "one",
+        label: "owner",
+      },
+      reverse: {
+        on: "$users",
+        has: "many",
+        label: "settings",
+      },
+    },
   },
   rooms: {},
 });

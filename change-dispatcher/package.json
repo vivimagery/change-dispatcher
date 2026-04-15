@@ -11,6 +11,7 @@
   "dependencies": {
     "@instantdb/admin": "latest",
     "@instantdb/react": "latest",
+    "@react-oauth/google": "^0.13.5",
     "chart.js": "^4.5.1",
     "next": "15.4.10",
     "react": "19.1.0",
