@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Change Dispatcher</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --red: #E24B4A;
+    --orange: #EF9F27;
+    --yellow: #97C459;
+    --green: #1D9E75;
+    --bg: #ffffff;
+    --bg2: #f8f9fa;
+    --fg: #1a1a2e;
+    --fg2: #6b7280;
+    --border: #e5e7eb;
+    --card: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1117;
+      --bg2: #1a1b26;
+      --fg: #e2e8f0;
+      --fg2: #94a3b8;
+      --border: #2d2d3d;
+      --card: #1e1f2e;
+    }
+  }
+  body { background: var(--bg); color: var(--fg); }
+  .card { background: var(--card); border: 0.5px solid var(--border); }
+  .bg2 { background: var(--bg2); }
+  .text-muted { color: var(--fg2); }
+  .border-c { border-color: var(--border); }
+
+  .tab-active { border-bottom: 2px solid var(--fg); font-weight: 600; }
+  .tab-inactive { border-bottom: 2px solid transparent; }
+
+  .type-red { background: var(--red); }
+  .type-orange { background: var(--orange); }
+  .type-yellow { background: var(--yellow); }
+  .type-green { background: var(--green); }
+
+  .radio-group label {
+    display: block;
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s;
+    font-size: 0.875rem;
+  }
+  .radio-group label:hover { background: var(--bg2); }
+  .radio-group input:checked + span { font-weight: 600; }
+
+  .battery-shell {
+    width: 60px; height: 28px;
+    border: 2px solid var(--fg);
+    border-radius: 4px;
+    position: relative;
+    display: inline-block;
+  }
+  .battery-shell::after {
+    content: '';
+    position: absolute;
+    right: -6px; top: 7px;
+    width: 4px; height: 12px;
+    background: var(--fg);
+    border-radius: 0 2px 2px 0;
+  }
+  .battery-fill {
+    height: 100%;
+    border-radius: 2px;
+    transition: width 0.3s, background 0.3s;
+  }
+
+  .screen { display: none; }
+  .screen.active { display: block; }
+
+  input[type="number"], input[type="text"], select {
+    background: var(--bg2);
+    color: var(--fg);
+    border: 0.5px solid var(--border);
+  }
+</style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-5xl mx-auto px-4 py-6">
+  <!-- Header -->
+  <div class="flex items-center justify-between mb-6">
+    <h1 class="text-xl font-bold tracking-tight">Change Dispatcher</h1>
+    <span class="text-muted text-xs">CBES Model · Anna Obukhova</span>
+  </div>
+
+  <!-- Tabs -->
+  <div class="flex gap-6 mb-6 border-b border-c text-sm">
+    <button onclick="showScreen('changes')" id="tab-changes" class="pb-2 tab-active">Changes</button>
+    <button onclick="showScreen('cbes')" id="tab-cbes" class="pb-2 tab-inactive">CBES Assessment</button>
+    <button onclick="showScreen('dashboard')" id="tab-dashboard" class="pb-2 tab-inactive">Dashboard</button>
+  </div>
+
+  <!-- Screen 1: Change List -->
+  <div id="screen-changes" class="screen active">
+    <div class="flex items-center justify-between mb-4">
+      <h2 class="font-semibold">Your Changes</h2>
+      <button onclick="openAddModal()" class="text-sm px-3 py-1.5 rounded-md bg2 border-c border hover:opacity-80">+ Add Change</button>
+    </div>
+    <div id="change-list" class="space-y-3"></div>
+    <div id="empty-state" class="text-center py-16 text-muted text-sm hidden">
+      No changes yet. Add your first change to get started.
+    </div>
+  </div>
+
+  <!-- Screen 2: CBES Assessment -->
+  <div id="screen-cbes" class="screen">
+    <div class="mb-4">
+      <label class="text-sm text-muted block mb-1">Select a change to assess</label>
+      <select id="cbes-select" onchange="loadCBES()" class="rounded-md px-3 py-2 text-sm w-full max-w-xs"></select>
+    </div>
+    <div id="cbes-form" class="hidden">
+      <div class="grid md:grid-cols-2 gap-6">
+        <!-- Resistance -->
+        <div>
+          <h3 class="font-semibold text-sm mb-3 flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-red-400 inline-block"></span>
+            Against Change (Resistance)
+          </h3>
+          <div class="space-y-4" id="resistance-params"></div>
+          <div class="mt-4 card rounded-lg p-3 text-sm">
+            Resistance total: <span id="resistance-total" class="font-bold">0</span>
+          </div>
+        </div>
+        <!-- Motivation -->
+        <div>
+          <h3 class="font-semibold text-sm mb-3 flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-emerald-400 inline-block"></span>
+            For Change (Motivation)
+          </h3>
+          <div class="space-y-4" id="motivation-params"></div>
+          <div class="mt-4 card rounded-lg p-3 text-sm">
+            Motivation total: <span id="motivation-total" class="font-bold">0</span>
+          </div>
+        </div>
+      </div>
+      <!-- Summary -->
+      <div class="mt-6 card rounded-xl p-5">
+        <div class="flex items-center gap-6 flex-wrap">
+          <div>
+            <div class="text-xs text-muted">CBES Score</div>
+            <div id="cbes-score" class="text-2xl font-bold">0</div>
+          </div>
+          <div>
+            <div class="text-xs text-muted">Energy Cost</div>
+            <div id="cbes-energy" class="text-2xl font-bold">0%</div>
+          </div>
+          <div id="cbes-indicator" class="w-4 h-4 rounded-full"></div>
+          <div id="cbes-interpretation" class="text-sm text-muted flex-1"></div>
+        </div>
+      </div>
+    </div>
+    <div id="cbes-empty" class="text-center py-16 text-muted text-sm">
+      Add changes first, then assess them here.
+    </div>
+  </div>
+
+  <!-- Screen 3: Dashboard -->
+  <div id="screen-dashboard" class="screen">
+    <div id="dashboard-blocked"></div>
+    <div id="dashboard-content">
+      <!-- Battery -->
+      <div class="card rounded-xl p-5 mb-6">
+        <div class="flex items-center gap-4 flex-wrap">
+          <div>
+            <div class="text-xs text-muted mb-1">Energy Battery</div>
+            <div class="flex items-center gap-3">
+              <div class="battery-shell">
+                <div id="battery-fill" class="battery-fill" style="width:70%"></div>
+              </div>
+              <span id="battery-label" class="text-sm font-semibold">70%</span>
+            </div>
+          </div>
+          <input type="range" id="battery-slider" min="0" max="100" value="70"
+                 oninput="updateBattery(this.value)" class="flex-1 min-w-[120px]">
+          <div class="text-sm text-muted">
+            Available for changes: <span id="available-energy" class="font-semibold">40%</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Chart -->
+      <div class="card rounded-xl p-4 mb-6">
+        <canvas id="dispatcher-chart" height="320"></canvas>
+      </div>
+
+      <!-- Stats -->
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-3" id="dashboard-stats">
+        <div class="card rounded-lg p-4 text-center">
+          <div class="text-xs text-muted">Total Changes</div>
+          <div id="stat-total" class="text-xl font-bold mt-1">0</div>
+        </div>
+        <div class="card rounded-lg p-4 text-center">
+          <div class="text-xs text-muted">Peak Load</div>
+          <div id="stat-peak" class="text-xl font-bold mt-1">0%</div>
+        </div>
+        <div class="card rounded-lg p-4 text-center">
+          <div class="text-xs text-muted">Peak Month</div>
+          <div id="stat-peak-month" class="text-xl font-bold mt-1">—</div>
+        </div>
+        <div class="card rounded-lg p-4 text-center">
+          <div class="text-xs text-muted">Months in Overload</div>
+          <div id="stat-overload" class="text-xl font-bold mt-1">0</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Add/Edit Modal -->
+<div id="modal-overlay" class="fixed inset-0 bg-black/40 hidden z-50 flex items-center justify-center" onclick="if(event.target===this)closeModal()">
+  <div class="card rounded-xl p-6 w-full max-w-sm mx-4" onclick="event.stopPropagation()">
+    <h3 id="modal-title" class="font-semibold mb-4">Add Change</h3>
+    <div class="space-y-3">
+      <div>
+        <label class="text-xs text-muted">Name</label>
+        <input type="text" id="modal-name" class="w-full rounded-md px-3 py-2 text-sm mt-1" placeholder="e.g. New job search">
+      </div>
+      <div>
+        <label class="text-xs text-muted">Type</label>
+        <select id="modal-type" class="w-full rounded-md px-3 py-2 text-sm mt-1">
+          <option value="red">🔴 Red — Long steep climb (~12mo)</option>
+          <option value="orange">🟠 Orange — Fast steep hill (~3mo)</option>
+          <option value="yellow">🟡 Yellow — Long gentle slope (~12mo)</option>
+          <option value="green">🟢 Green — Speed bump (~1mo)</option>
+        </select>
+      </div>
+      <div>
+        <label class="text-xs text-muted">Start Month (0–12)</label>
+        <input type="number" id="modal-start" min="0" max="12" value="0" class="w-full rounded-md px-3 py-2 text-sm mt-1">
+      </div>
+    </div>
+    <div class="flex gap-2 mt-5">
+      <button onclick="closeModal()" class="flex-1 text-sm px-3 py-2 rounded-md bg2 border border-c">Cancel</button>
+      <button onclick="saveChange()" class="flex-1 text-sm px-3 py-2 rounded-md text-white" style="background:var(--fg)">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ── State ──
+const TYPE_COLORS = { red: '#E24B4A', orange: '#EF9F27', yellow: '#97C459', green: '#1D9E75' };
+const TYPE_SIGMA  = { red: 3.5, orange: 1, yellow: 4, green: 0.4 };
+const TYPE_DEFAULT_AMP = { red: 9, orange: 9, yellow: 5, green: 5 };
+const TYPE_LABELS = { red: 'Long steep climb', orange: 'Fast steep hill', yellow: 'Long gentle slope', green: 'Speed bump' };
+
+const CBES_PARAMS = [
+  { id: 'cortisol', name: 'Amygdala — Cortisol', desc: 'Fear / uncertainty', group: 'resistance',
+    options: [[-2,'Big and scary'],[-1,'Some unclear elements'],[0,'Clear, no anxiety']] },
+  { id: 'gps', name: 'Entorhinal Cortex — GPS', desc: 'New places / people / processes', group: 'resistance',
+    options: [[-2,'Lots of new everything'],[-1,'Some new interactions'],[0,'Same as before']] },
+  { id: 'habit', name: 'Striatum — Habit', desc: 'New actions to build', group: 'resistance',
+    options: [[-2,'Lots of new habits'],[-1,'Some new actions'],[0,'No new actions']] },
+  { id: 'failure', name: 'Habenula — Failure Risk', desc: 'Social / public risk', group: 'resistance',
+    options: [[-2,'Might fail publicly'],[-1,'Some failure risk'],[0,'Confident in success']] },
+  { id: 'past', name: 'Hippocampus — Past', desc: 'Experience with similar changes', group: 'motivation',
+    options: [[-2,'Continuing old way causes problems'],[-1,'Did it wrong before'],[0,'Know what not to do'],[1,'Have useful experience'],[2,'Past gives confidence']] },
+  { id: 'present', name: 'Serotonin — Present', desc: 'Current state / foundation', group: 'motivation',
+    options: [[-2,'Present is terrible'],[-1,'Uncomfortable but familiar'],[0,'Neutral'],[1,'Present gives me strength'],[2,'I can rely on myself']] },
+  { id: 'future', name: 'Dopamine — Future', desc: 'Anticipation / reward', group: 'motivation',
+    options: [[-2,'Lots of difficulty, little reward'],[-1,'More effort than reward'],[0,'Somewhat interesting'],[1,'Interesting and new'],[2,'Aligns with personal goals']] },
+];
+
+let state = loadState();
+let editingId = null;
+let chart = null;
+
+function loadState() {
+  try {
+    const s = JSON.parse(localStorage.getItem('change-dispatcher'));
+    if (s && s.changes) return s;
+  } catch {}
+  return defaultState();
+}
+
+function defaultState() {
+  return {
+    battery: 70,
+    changes: [
+      { id: genId(), name: 'New job title', type: 'red', startMonth: 5, cbes: {} },
+      { id: genId(), name: 'Migrate Excel to AYON', type: 'orange', startMonth: 1, cbes: {} },
+      { id: genId(), name: 'Fix sleep schedule', type: 'yellow', startMonth: 3, cbes: {} },
+      { id: genId(), name: 'Configure VPN', type: 'green', startMonth: 0, cbes: {} },
+    ]
+  };
+}
+
+function saveState() {
+  localStorage.setItem('change-dispatcher', JSON.stringify(state));
+}
+
+function genId() { return Math.random().toString(36).slice(2, 9); }
+
+// ── Navigation ──
+function showScreen(name) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  document.getElementById('screen-' + name).classList.add('active');
+  document.querySelectorAll('[id^="tab-"]').forEach(t => { t.className = 'pb-2 ' + (t.id === 'tab-' + name ? 'tab-active' : 'tab-inactive'); });
+  if (name === 'cbes') populateCBESSelect();
+  if (name === 'dashboard') renderDashboard();
+}
+
+// ── Screen 1: Change List ──
+function renderChangeList() {
+  const list = document.getElementById('change-list');
+  const empty = document.getElementById('empty-state');
+  if (state.changes.length === 0) {
+    list.innerHTML = '';
+    empty.classList.remove('hidden');
+    return;
+  }
+  empty.classList.add('hidden');
+  list.innerHTML = state.changes.map(c => {
+    const score = getCBESScore(c);
+    const scored = Object.keys(c.cbes).length === 7;
+    const energy = score * 2;
+    return `
+    <div class="card rounded-lg p-4 flex items-center gap-3">
+      <div class="w-3 h-3 rounded-full flex-shrink-0" style="background:${TYPE_COLORS[c.type]}"></div>
+      <div class="flex-1 min-w-0">
+        <div class="font-medium text-sm truncate">${esc(c.name)}</div>
+        <div class="text-xs text-muted">${TYPE_LABELS[c.type]} · Month ${c.startMonth}${scored ? ` · CBES ${score} (${energy > 0 ? '+' : ''}${energy}%)` : ' · <span style="color:var(--orange)">needs assessment</span>'}</div>
+      </div>
+      <button onclick="openEditModal('${c.id}')" class="text-xs text-muted hover:opacity-70 px-2">Edit</button>
+      <button onclick="deleteChange('${c.id}')" class="text-xs text-muted hover:opacity-70 px-2">×</button>
+    </div>`;
+  }).join('');
+}
+
+function deleteChange(id) {
+  state.changes = state.changes.filter(c => c.id !== id);
+  saveState(); renderChangeList();
+}
+
+// ── Modal ──
+function openAddModal() {
+  editingId = null;
+  document.getElementById('modal-title').textContent = 'Add Change';
+  document.getElementById('modal-name').value = '';
+  document.getElementById('modal-type').value = 'red';
+  document.getElementById('modal-start').value = '0';
+  document.getElementById('modal-overlay').classList.remove('hidden');
+}
+
+function openEditModal(id) {
+  const c = state.changes.find(x => x.id === id);
+  if (!c) return;
+  editingId = id;
+  document.getElementById('modal-title').textContent = 'Edit Change';
+  document.getElementById('modal-name').value = c.name;
+  document.getElementById('modal-type').value = c.type;
+  document.getElementById('modal-start').value = c.startMonth;
+  document.getElementById('modal-overlay').classList.remove('hidden');
+}
+
+function closeModal() {
+  document.getElementById('modal-overlay').classList.add('hidden');
+}
+
+function saveChange() {
+  const name = document.getElementById('modal-name').value.trim();
+  const type = document.getElementById('modal-type').value;
+  const startMonth = Math.max(0, Math.min(12, parseInt(document.getElementById('modal-start').value) || 0));
+  if (!name) return;
+  if (editingId) {
+    const c = state.changes.find(x => x.id === editingId);
+    if (c) { c.name = name; c.type = type; c.startMonth = startMonth; }
+  } else {
+    state.changes.push({ id: genId(), name, type, startMonth, cbes: {} });
+  }
+  saveState(); closeModal(); renderChangeList();
+}
+
+// ── Screen 2: CBES ──
+function populateCBESSelect() {
+  const sel = document.getElementById('cbes-select');
+  const form = document.getElementById('cbes-form');
+  const empty = document.getElementById('cbes-empty');
+  if (state.changes.length === 0) {
+    sel.innerHTML = '';
+    form.classList.add('hidden');
+    empty.classList.remove('hidden');
+    return;
+  }
+  empty.classList.add('hidden');
+  form.classList.remove('hidden');
+  const prevVal = sel.value;
+  sel.innerHTML = state.changes.map(c => {
+    const done = Object.keys(c.cbes).length === 7;
+    return `<option value="${c.id}">${done ? '✓' : '○'} ${esc(c.name)} (${c.type})</option>`;
+  }).join('');
+  // Auto-select first incomplete change
+  const incomplete = state.changes.find(c => Object.keys(c.cbes).length < 7);
+  if (incomplete && !state.changes.find(c => c.id === prevVal)) sel.value = incomplete.id;
+  if (state.changes.find(c => c.id === prevVal)) sel.value = prevVal;
+  loadCBES();
+}
+
+function loadCBES() {
+  const id = document.getElementById('cbes-select').value;
+  const c = state.changes.find(x => x.id === id);
+  if (!c) return;
+
+  ['resistance', 'motivation'].forEach(group => {
+    const container = document.getElementById(group + '-params');
+    container.innerHTML = CBES_PARAMS.filter(p => p.group === group).map(p => `
+      <div class="card rounded-lg p-3">
+        <div class="text-sm font-medium">${p.name}</div>
+        <div class="text-xs text-muted mb-2">${p.desc}</div>
+        <div class="radio-group space-y-0.5">
+          ${p.options.map(([val, label]) => `
+            <label class="flex items-center gap-2">
+              <input type="radio" name="cbes-${p.id}" value="${val}"
+                     ${c.cbes[p.id] === val ? 'checked' : ''}
+                     onchange="setCBESParam('${id}','${p.id}',${val})">
+              <span>${val > 0 ? '+' : ''}${val}: ${label}</span>
+            </label>
+          `).join('')}
+        </div>
+      </div>
+    `).join('');
+  });
+  updateCBESSummary(c);
+}
+
+function setCBESParam(changeId, paramId, value) {
+  const c = state.changes.find(x => x.id === changeId);
+  if (!c) return;
+  c.cbes[paramId] = value;
+  saveState();
+  updateCBESSummary(c);
+}
+
+function getCBESScore(c) {
+  return CBES_PARAMS.reduce((sum, p) => sum + (c.cbes[p.id] ?? 0), 0);
+}
+
+function updateCBESSummary(c) {
+  const resistance = CBES_PARAMS.filter(p => p.group === 'resistance').reduce((s, p) => s + (c.cbes[p.id] ?? 0), 0);
+  const motivation = CBES_PARAMS.filter(p => p.group === 'motivation').reduce((s, p) => s + (c.cbes[p.id] ?? 0), 0);
+  const score = resistance + motivation;
+  const energy = score * 2;
+
+  document.getElementById('resistance-total').textContent = resistance;
+  document.getElementById('motivation-total').textContent = motivation;
+  document.getElementById('cbes-score').textContent = score;
+  document.getElementById('cbes-energy').textContent = energy + '%';
+
+  const ind = document.getElementById('cbes-indicator');
+  if (score <= -8) { ind.style.background = TYPE_COLORS.red; }
+  else if (score <= -4) { ind.style.background = TYPE_COLORS.orange; }
+  else if (score <= 0) { ind.style.background = TYPE_COLORS.yellow; }
+  else { ind.style.background = TYPE_COLORS.green; }
+
+  const interp = document.getElementById('cbes-interpretation');
+  if (score <= -8) interp.textContent = 'Very heavy change. High resistance, consider breaking it into smaller steps or delaying.';
+  else if (score <= -4) interp.textContent = 'Significant change. Plan extra recovery time and support.';
+  else if (score <= 0) interp.textContent = 'Moderate change. Manageable with some planning.';
+  else interp.textContent = 'Light or energizing change. Motivation outweighs resistance.';
+}
+
+// ── Screen 3: Dashboard ──
+function isAllScored() {
+  return state.changes.length > 0 && state.changes.every(c => Object.keys(c.cbes).length === 7);
+}
+
+function getEnergyCost(c) {
+  // Negative CBES = costs energy (positive on chart), Positive CBES = gives energy (negative on chart)
+  return getCBESScore(c) * 2; // e.g. -5 score → -10% → costs 10% (plotted as +10 above axis)
+}
+
+function getAmplitude(c) {
+  // Returns signed: negative = costs energy (plot above axis), positive = gives energy (plot below axis)
+  return -getEnergyCost(c); // flip: negative cost → positive amplitude (above x), positive cost → negative amplitude (below x)
+}
+
+function bellCurve(t, center, sigma, amplitude) {
+  // amplitude can be negative (gives energy → below axis)
+  return amplitude * Math.exp(-0.5 * ((t - center) / sigma) ** 2);
+}
+
+function getCenter(c) {
+  // Peak at start + half of ~2*sigma range
+  return c.startMonth + TYPE_SIGMA[c.type];
+}
+
+function updateBattery(val) {
+  val = parseInt(val);
+  state.battery = val;
+  saveState();
+  const fill = document.getElementById('battery-fill');
+  fill.style.width = val + '%';
+  fill.style.background = val > 50 ? TYPE_COLORS.green : val > 25 ? TYPE_COLORS.orange : TYPE_COLORS.red;
+  document.getElementById('battery-label').textContent = val + '%';
+  document.getElementById('available-energy').textContent = Math.max(0, val - 30) + '%';
+  renderChart();
+}
+
+function renderDashboard() {
+  const content = document.getElementById('dashboard-content');
+  const blocked = document.getElementById('dashboard-blocked');
+  if (!isAllScored()) {
+    content.classList.add('hidden');
+    blocked.classList.remove('hidden');
+    const unscored = state.changes.filter(c => Object.keys(c.cbes).length < 7);
+    blocked.innerHTML = `
+      <div class="text-center py-16">
+        <div class="text-muted text-sm mb-2">Complete CBES assessment for all changes first</div>
+        <div class="text-xs text-muted">${unscored.length} change${unscored.length > 1 ? 's' : ''} remaining: ${unscored.map(c => esc(c.name)).join(', ')}</div>
+        <button onclick="showScreen('cbes')" class="mt-4 text-sm px-4 py-2 rounded-md bg2 border border-c hover:opacity-80">Go to Assessment</button>
+      </div>`;
+    return;
+  }
+  blocked.classList.add('hidden');
+  content.classList.remove('hidden');
+  document.getElementById('battery-slider').value = state.battery;
+  updateBattery(state.battery);
+}
+
+function renderChart() {
+  const ctx = document.getElementById('dispatcher-chart').getContext('2d');
+  const steps = 200;
+  const labels = [];
+  for (let i = 0; i <= steps; i++) labels.push((i / steps * 14).toFixed(1));
+
+  const datasets = [];
+  const cumulative = new Array(steps + 1).fill(0);
+
+  state.changes.forEach(c => {
+    const center = getCenter(c);
+    const sigma = TYPE_SIGMA[c.type];
+    const amp = getAmplitude(c);
+    const data = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps * 14;
+      // amp > 0 = costs energy (above axis), amp < 0 = gives energy (below axis)
+      const v = bellCurve(t, center, sigma, amp);
+      data.push(v);
+      cumulative[i] += v;
+    }
+    datasets.push({
+      label: c.name,
+      data,
+      borderColor: TYPE_COLORS[c.type],
+      backgroundColor: TYPE_COLORS[c.type] + '20',
+      fill: { target: 'origin' },
+      borderWidth: 1.5,
+      pointRadius: 0,
+      tension: 0.4,
+    });
+  });
+
+  // Cumulative line
+  datasets.push({
+    label: 'Total Load',
+    data: cumulative,
+    borderColor: getComputedStyle(document.documentElement).getPropertyValue('--fg').trim(),
+    borderWidth: 2.5,
+    pointRadius: 0,
+    fill: false,
+    tension: 0.4,
+  });
+
+  // Threshold line
+  const threshold = Math.max(0, state.battery - 30);
+  datasets.push({
+    label: 'Burnout Threshold',
+    data: new Array(steps + 1).fill(threshold),
+    borderColor: '#E24B4A',
+    borderWidth: 1.5,
+    borderDash: [6, 4],
+    pointRadius: 0,
+    fill: false,
+  });
+
+  // Danger zone (above threshold)
+  const dangerData = cumulative.map(v => v > threshold ? v : null);
+  datasets.push({
+    label: 'Danger Zone',
+    data: dangerData,
+    borderColor: 'transparent',
+    backgroundColor: 'rgba(226,75,74,0.15)',
+    fill: { target: { value: threshold } },
+    pointRadius: 0,
+    spanGaps: false,
+  });
+
+  if (chart) chart.destroy();
+  chart = new Chart(ctx, {
+    type: 'line',
+    data: { labels, datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'nearest', intersect: false },
+      scales: {
+        x: {
+          title: { display: true, text: 'Month' },
+          ticks: {
+            callback: (val, i) => i % Math.round(steps / 14) === 0 ? Math.round(i / steps * 14) : '',
+            maxTicksLimit: 15,
+          },
+          grid: { display: false },
+        },
+        y: {
+          title: { display: true, text: 'Costs energy ↑    ↓ Gives energy' },
+          grid: { color: 'rgba(128,128,128,0.1)' },
+          ticks: {
+            callback: (val) => Math.abs(val) + '%'
+          }
+        }
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            title: (items) => 'Month ' + (parseFloat(items[0].label)).toFixed(1),
+            label: (item) => {
+              const v = item.raw;
+              if (v == null) return '';
+              if (v > 0) return item.dataset.label + ': costs ' + v.toFixed(1) + '%';
+              if (v < 0) return item.dataset.label + ': gives ' + Math.abs(v).toFixed(1) + '%';
+              return item.dataset.label + ': 0%';
+            },
+          }
+        }
+      }
+    }
+  });
+
+  // Stats — peak load is highest energy cost (max positive value on chart)
+  const peakLoad = Math.max(0, ...cumulative);
+  const peakIdx = cumulative.indexOf(peakLoad);
+  const peakMonth = peakLoad > 0 ? (peakIdx / steps * 14).toFixed(1) : '—';
+  const overloadMonths = new Set();
+  cumulative.forEach((v, i) => {
+    if (v > threshold) overloadMonths.add(Math.floor(i / steps * 14));
+  });
+
+  document.getElementById('stat-total').textContent = state.changes.length;
+  document.getElementById('stat-peak').textContent = peakLoad.toFixed(1) + '%';
+  document.getElementById('stat-peak-month').textContent = peakMonth;
+  document.getElementById('stat-overload').textContent = overloadMonths.size;
+  document.getElementById('stat-peak').style.color = peakLoad > threshold ? TYPE_COLORS.red : '';
+  document.getElementById('stat-overload').style.color = overloadMonths.size > 0 ? TYPE_COLORS.red : '';
+}
+
+// ── Util ──
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+// ── Init ──
+renderChangeList();
+</script>
+</body>
+</html>
