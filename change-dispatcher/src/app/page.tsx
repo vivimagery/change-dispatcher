@@ -697,6 +697,7 @@ function DispatcherSection({
   batterySettingId?: string;
   userId: string;
 }) {
+  const pendingIdRef = useRef<string | null>(null);
   const updateBattery = useCallback(
     (val: number) => {
       if (batterySettingId) {
@@ -704,8 +705,11 @@ function DispatcherSection({
           db.tx.settings[batterySettingId].update({ value: val })
         );
       } else {
+        if (!pendingIdRef.current) {
+          pendingIdRef.current = id();
+        }
         db.transact(
-          db.tx.settings[id()]
+          db.tx.settings[pendingIdRef.current]
             .update({ key: "battery", value: val })
             .link({ owner: userId })
         );
