@@ -1,0 +1,1376 @@
+"use client";
+
+import { db } from "@/lib/db";
+import { type AppSchema } from "@/instant.schema";
+import { id, InstaQLEntity } from "@instantdb/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Chart,
+  LineElement,
+  PointElement,
+  LineController,
+  LinearScale,
+  CategoryScale,
+  Filler,
+  Tooltip,
+} from "chart.js";
+
+Chart.register(
+  LineElement,
+  PointElement,
+  LineController,
+  LinearScale,
+  CategoryScale,
+  Filler,
+  Tooltip
+);
+
+type Change = InstaQLEntity<AppSchema, "changes">;
+
+// ── Constants ──
+
+const TYPE_COLORS: Record<string, string> = {
+  red: "#E24B4A",
+  orange: "#EF9F27",
+  yellow: "#97C459",
+  green: "#1D9E75",
+};
+
+const TYPE_LABELS: Record<string, string> = {
+  red: "Долгий крутой подъём",
+  orange: "Быстрый крутой подъём",
+  yellow: "Долгий пологий подъём",
+  green: "Лежачий полицейский",
+};
+
+const CHANGE_TYPE_LABELS: Record<string, string> = {
+  stress: "Стресс",
+  prevent: "Будет хуже",
+  improve: "Хочу лучше",
+};
+
+const TYPE_SIGMA: Record<string, number> = {
+  red: 3.5,
+  orange: 1,
+  yellow: 4,
+  green: 0.4,
+};
+
+type CbesParamId =
+  | "cortisol"
+  | "gps"
+  | "habit"
+  | "failure"
+  | "past"
+  | "present"
+  | "future";
+
+interface CbesParam {
+  id: CbesParamId;
+  name: string;
+  desc: string;
+  group: "resistance" | "motivation";
+  options: [number, string][];
+}
+
+const CBES_PARAMS: CbesParam[] = [
+  {
+    id: "cortisol",
+    name: "Амигдала — Кортизол",
+    desc: "Страх / неопределённость",
+    group: "resistance",
+    options: [
+      [-2, "Большое и страшное"],
+      [-1, "Есть неясные элементы"],
+      [0, "Ясно, нет тревоги"],
+    ],
+  },
+  {
+    id: "gps",
+    name: "Энторинальная кора — GPS",
+    desc: "Новые места / люди / процессы",
+    group: "resistance",
+    options: [
+      [-2, "Много нового всего"],
+      [-1, "Немного новых взаимодействий"],
+      [0, "Как раньше"],
+    ],
+  },
+  {
+    id: "habit",
+    name: "Стриатум — Привычка",
+    desc: "Новые действия для формирования",
+    group: "resistance",
+    options: [
+      [-2, "Много новых привычек"],
+      [-1, "Некоторые новые действия"],
+      [0, "Без новых действий"],
+    ],
+  },
+  {
+    id: "failure",
+    name: "Хабенула — Риск провала",
+    desc: "Социальный / публичный риск",
+    group: "resistance",
+    options: [
+      [-2, "Могу провалиться публично"],
+      [-1, "Некоторый риск провала"],
+      [0, "Уверен в успехе"],
+    ],
+  },
+  {
+    id: "past",
+    name: "Гиппокамп — Прошлое",
+    desc: "Опыт с подобными изменениями",
+    group: "motivation",
+    options: [
+      [-2, "Старый способ вызывает проблемы"],
+      [-1, "Делал неправильно раньше"],
+      [0, "Знаю чего не делать"],
+      [1, "Есть полезный опыт"],
+      [2, "Прошлое даёт уверенность"],
+    ],
+  },
+  {
+    id: "present",
+    name: "Серотонин — Настоящее",
+    desc: "Текущее состояние / опора",
+    group: "motivation",
+    options: [
+      [-2, "Настоящее ужасно"],
+      [-1, "Некомфортно, но привычно"],
+      [0, "Нейтрально"],
+      [1, "Настоящее даёт силы"],
+      [2, "Могу опереться на себя"],
+    ],
+  },
+  {
+    id: "future",
+    name: "Дофамин — Будущее",
+    desc: "Предвкушение / награда",
+    group: "motivation",
+    options: [
+      [-2, "Много трудностей, мало награды"],
+      [-1, "Больше усилий чем награды"],
+      [0, "Немного интересно"],
+      [1, "Интересно и ново"],
+      [2, "Совпадает с личными целями"],
+    ],
+  },
+];
+
+const CBES_FIELD_MAP: Record<CbesParamId, keyof Change> = {
+  cortisol: "cbesCortisol",
+  gps: "cbesGps",
+  habit: "cbesHabit",
+  failure: "cbesFailure",
+  past: "cbesPast",
+  present: "cbesPresent",
+  future: "cbesFuture",
+};
+
+function getCbesFromChange(c: Change): Record<CbesParamId, number> {
+  return {
+    cortisol: c.cbesCortisol ?? 0,
+    gps: c.cbesGps ?? 0,
+    habit: c.cbesHabit ?? 0,
+    failure: c.cbesFailure ?? 0,
+    past: c.cbesPast ?? 0,
+    present: c.cbesPresent ?? 0,
+    future: c.cbesFuture ?? 0,
+  };
+}
+
+function getCBESScore(c: Change): number {
+  return CBES_PARAMS.reduce(
+    (sum, p) => sum + ((c[CBES_FIELD_MAP[p.id]] as number) ?? 0),
+    0
+  );
+}
+
+function bellCurve(
+  t: number,
+  center: number,
+  sigma: number,
+  amplitude: number
+): number {
+  return amplitude * Math.exp(-0.5 * ((t - center) / sigma) ** 2);
+}
+
+// Duration in months for each energy type (how long the peak effect lasts)
+const TYPE_DURATION: Record<string, number> = {
+  red: 12,
+  orange: 3,
+  yellow: 12,
+  green: 1,
+};
+
+const MONTH_NAMES_RU = [
+  "Янв", "Фев", "Мар", "Апр", "Май", "Июн",
+  "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек",
+];
+
+/** Convert a date string to fractional months since epoch (for absolute positioning) */
+function dateToMonths(dateStr: string): number {
+  const d = new Date(dateStr);
+  return d.getFullYear() * 12 + d.getMonth() + d.getDate() / 30;
+}
+
+/** Get the absolute month position where the change starts */
+function getChangeStart(c: Change): number {
+  if (!c.date) return dateToMonths(new Date().toISOString());
+  return dateToMonths(c.date);
+}
+
+/** The bell curve center is at start + sigma (peak of energy cost) */
+function getChangeCenter(c: Change): number {
+  return getChangeStart(c) + TYPE_SIGMA[c.energyType || "green"];
+}
+
+/** The approximate end of the change effect (start + full duration) */
+function getChangeEnd(c: Change): number {
+  return getChangeStart(c) + TYPE_DURATION[c.energyType || "green"];
+}
+
+function getAmplitude(c: Change): number {
+  return -(getCBESScore(c) * 2);
+}
+
+/** Compute the adaptive timeline range from the list of changes (in absolute months) */
+function getTimelineRange(changes: Change[]): { startM: number; endM: number; spanMonths: number } {
+  if (changes.length === 0) {
+    const now = dateToMonths(new Date().toISOString());
+    return { startM: now, endM: now + 6, spanMonths: 6 };
+  }
+  const starts = changes.map(getChangeStart);
+  const ends = changes.map(getChangeEnd);
+  // 1 month padding on each side, minimum 3 month span
+  const earliest = Math.min(...starts) - 1;
+  const latest = Math.max(...ends) + 1;
+  const spanMonths = Math.max(3, latest - earliest);
+  return { startM: earliest, endM: earliest + spanMonths, spanMonths };
+}
+
+/** Format an absolute month value to "Мар '26" */
+function formatMonth(absMonth: number, showYear = false): string {
+  const m = ((Math.floor(absMonth) % 12) + 12) % 12;
+  const y = Math.floor(absMonth / 12);
+  if (showYear) return `${MONTH_NAMES_RU[m]} '${String(y).slice(2)}`;
+  return MONTH_NAMES_RU[m];
+}
+
+// ── Tab type ──
+type Tab = "checkin" | "tools" | "friends" | "analyze";
+
+// ── Main App ──
+
+export default function App() {
+  const { isLoading, error, data } = db.useQuery({
+    changes: { $: { order: { createdAt: "desc" } } },
+    settings: {},
+  });
+  const [activeTab, setActiveTab] = useState<Tab>("checkin");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [showForm, setShowForm] = useState(false);
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-bg">
+        <div className="text-fg2 text-lg">Загрузка...</div>
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-bg">
+        <div className="text-red p-4">Ошибка: {error.message}</div>
+      </div>
+    );
+  }
+
+  const { changes, settings } = data;
+  const batterySetting = settings.find((s) => s.key === "battery");
+  const battery = batterySetting?.value ?? 70;
+
+  const openAdd = () => {
+    setEditingId(null);
+    setShowForm(true);
+  };
+
+  const openEdit = (changeId: string) => {
+    setEditingId(changeId);
+    setShowForm(true);
+  };
+
+  const closeForm = () => {
+    setShowForm(false);
+    setEditingId(null);
+  };
+
+  if (showForm) {
+    const editChange = editingId
+      ? changes.find((c) => c.id === editingId)
+      : undefined;
+    return (
+      <ChangeForm
+        change={editChange}
+        onClose={closeForm}
+      />
+    );
+  }
+
+  return (
+    <>
+      <div className="max-w-[480px] mx-auto px-4 pb-20 min-h-screen">
+        {activeTab === "checkin" && (
+          <CheckInScreen
+            changes={changes}
+            onAdd={openAdd}
+            onEdit={openEdit}
+          />
+        )}
+        {activeTab === "tools" && <PlaceholderScreen title="Инструменты" icon="&#9881;" sub="Инструменты для работы с изменениями" />}
+        {activeTab === "friends" && <PlaceholderScreen title="Друзья" icon="&#9825;" sub="Поддержка и обмен опытом" />}
+        {activeTab === "analyze" && (
+          <AnalyzeScreen
+            changes={changes}
+            battery={battery}
+            batterySettingId={batterySetting?.id}
+          />
+        )}
+      </div>
+      <BottomNav active={activeTab} onNavigate={setActiveTab} />
+    </>
+  );
+}
+
+// ── Check-In Screen ──
+
+function CheckInScreen({
+  changes,
+  onAdd,
+  onEdit,
+}: {
+  changes: Change[];
+  onAdd: () => void;
+  onEdit: (id: string) => void;
+}) {
+  return (
+    <>
+      <div className="py-4 flex items-center gap-3">
+        <h1 className="text-[28px] font-bold tracking-tight">
+          Change Dispatcher
+        </h1>
+      </div>
+
+      <div className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-3 mt-6">
+        Мои изменения
+      </div>
+
+      {changes.length === 0 ? (
+        <div className="text-center py-10">
+          <div className="text-[40px] opacity-20 mb-3">~</div>
+          <div className="text-fg2 text-sm">Пока нет изменений</div>
+          <div className="text-fg2 text-[13px] opacity-60">
+            Нажмите кнопку ниже, чтобы добавить
+          </div>
+        </div>
+      ) : (
+        <div>
+          {changes.map((c) => (
+            <ChangeCard key={c.id} change={c} onClick={() => onEdit(c.id)} />
+          ))}
+        </div>
+      )}
+
+      <button
+        onClick={onAdd}
+        className="w-full p-4 rounded-2xl border-2 border-dashed border-border-c text-accent text-[15px] font-semibold flex items-center justify-center gap-2 mt-3 hover:bg-accent-light transition-colors bg-transparent cursor-pointer"
+      >
+        <svg
+          width="20"
+          height="20"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+        >
+          <line x1="12" y1="5" x2="12" y2="19" />
+          <line x1="5" y1="12" x2="19" y2="12" />
+        </svg>
+        Добавить изменение
+      </button>
+    </>
+  );
+}
+
+// ── Analyze Screen ──
+
+function AnalyzeScreen({
+  changes,
+  battery,
+  batterySettingId,
+}: {
+  changes: Change[];
+  battery: number;
+  batterySettingId?: string;
+}) {
+  return (
+    <>
+      <div className="py-4 flex items-center gap-3">
+        <h1 className="text-[28px] font-bold tracking-tight">Анализ</h1>
+      </div>
+
+      {changes.length === 0 ? (
+        <div className="text-center py-10">
+          <div className="text-[40px] opacity-20 mb-3">&#9783;</div>
+          <div className="text-fg2 text-sm">Нет данных для анализа</div>
+          <div className="text-fg2 text-[13px] opacity-60">
+            Добавьте изменения на вкладке Check in
+          </div>
+        </div>
+      ) : (
+        <DispatcherSection
+          changes={changes}
+          battery={battery}
+          batterySettingId={batterySettingId}
+        />
+      )}
+    </>
+  );
+}
+
+// ── Change Card ──
+
+function ChangeCard({
+  change,
+  onClick,
+}: {
+  change: Change;
+  onClick: () => void;
+}) {
+  const score = getCBESScore(change);
+  const scored =
+    CBES_PARAMS.every((p) => (change[CBES_FIELD_MAP[p.id]] as number) !== 0) ||
+    CBES_PARAMS.some((p) => (change[CBES_FIELD_MAP[p.id]] as number) !== 0);
+  const typeLabel = CHANGE_TYPE_LABELS[change.changeType] || "";
+  const dateStr = change.date
+    ? new Date(change.date).toLocaleDateString("ru-RU", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      })
+    : "";
+
+  return (
+    <div
+      onClick={onClick}
+      className="bg-card border border-border-c rounded-2xl p-4 mb-2.5 flex items-center gap-3 cursor-pointer transition-transform active:scale-[0.98]"
+    >
+      <div
+        className="w-2.5 h-2.5 rounded-full shrink-0"
+        style={{ background: TYPE_COLORS[change.energyType || "green"] }}
+      />
+      <div className="flex-1 min-w-0">
+        <div className="text-[15px] font-semibold truncate">{change.name}</div>
+        <div className="text-fg2 text-xs mt-0.5">
+          {typeLabel}
+          {dateStr ? ` \u00b7 ${dateStr}` : ""}
+          {scored ? ` \u00b7 CBES ${score}` : ""}
+        </div>
+      </div>
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="var(--fg2)"
+        strokeWidth="2"
+        strokeLinecap="round"
+      >
+        <polyline points="9 18 15 12 9 6" />
+      </svg>
+    </div>
+  );
+}
+
+// ── Dispatcher Section ──
+
+function DispatcherSection({
+  changes,
+  battery,
+  batterySettingId,
+}: {
+  changes: Change[];
+  battery: number;
+  batterySettingId?: string;
+}) {
+  const updateBattery = useCallback(
+    (val: number) => {
+      if (batterySettingId) {
+        db.transact(
+          db.tx.settings[batterySettingId].update({ value: val })
+        );
+      } else {
+        db.transact(
+          db.tx.settings[id()].update({ key: "battery", value: val })
+        );
+      }
+    },
+    [batterySettingId]
+  );
+
+  const batteryColor =
+    battery > 50
+      ? TYPE_COLORS.green
+      : battery > 25
+        ? TYPE_COLORS.orange
+        : TYPE_COLORS.red;
+  const available = Math.max(0, battery - 30);
+
+  return (
+    <div className="mt-7">
+      <div className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-3">
+        Dispatcher
+      </div>
+
+      {/* Battery */}
+      <div className="bg-card border border-border-c rounded-[14px] p-4 mb-3">
+        <div className="flex items-center gap-3 flex-wrap">
+          <div>
+            <div className="text-fg2 text-[11px] mb-1">Батарея энергии</div>
+            <div className="flex items-center gap-2">
+              <div className="relative inline-block w-[52px] h-6 border-2 border-fg rounded">
+                <div
+                  className="h-full rounded-sm transition-all"
+                  style={{ width: `${battery}%`, background: batteryColor }}
+                />
+                <div
+                  className="absolute -right-[5px] top-[5px] w-[3px] h-3 bg-fg"
+                  style={{ borderRadius: "0 2px 2px 0" }}
+                />
+              </div>
+              <span className="text-sm font-semibold">{battery}%</span>
+            </div>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={battery}
+            onChange={(e) => updateBattery(parseInt(e.target.value))}
+            className="flex-1 min-w-[80px]"
+          />
+          <div className="text-fg2 text-xs">
+            Доступно:{" "}
+            <span className="font-semibold">{available}%</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Chart */}
+      <DispatcherChart changes={changes} battery={battery} />
+
+      {/* Stats */}
+      <DispatcherStats changes={changes} battery={battery} />
+    </div>
+  );
+}
+
+// ── Dispatcher Chart ──
+
+function DispatcherChart({
+  changes,
+  battery,
+}: {
+  changes: Change[];
+  battery: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const chartRef = useRef<Chart | null>(null);
+
+  const chartData = useMemo(() => {
+    const { startM, spanMonths } = getTimelineRange(changes);
+    const steps = 200;
+
+    // Labels for each data point (used in tooltips)
+    const labels: string[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const absMonth = startM + (i / steps) * spanMonths;
+      labels.push(formatMonth(absMonth, true));
+    }
+
+    // Build tick positions at each whole-month boundary
+    const monthTicks: { index: number; label: string }[] = [];
+    const firstWholeMonth = Math.ceil(startM);
+    const lastWholeMonth = Math.floor(startM + spanMonths);
+    for (let m = firstWholeMonth; m <= lastWholeMonth; m++) {
+      const idx = Math.round(((m - startM) / spanMonths) * steps);
+      if (idx >= 0 && idx <= steps) {
+        const mIdx = ((m % 12) + 12) % 12;
+        const isJanOrFirst = m === firstWholeMonth || mIdx === 0;
+        monthTicks.push({
+          index: idx,
+          label: isJanOrFirst
+            ? formatMonth(m, true)
+            : MONTH_NAMES_RU[mIdx],
+        });
+      }
+    }
+
+    const datasets: any[] = [];
+    const cumulative = new Array(steps + 1).fill(0);
+
+    changes.forEach((c) => {
+      const center = getChangeCenter(c);
+      const sigma = TYPE_SIGMA[c.energyType || "green"];
+      const amp = getAmplitude(c);
+      const givesEnergy = amp < 0;
+      const data: number[] = [];
+      for (let i = 0; i <= steps; i++) {
+        const t = startM + (i / steps) * spanMonths;
+        const v = bellCurve(t, center, sigma, amp);
+        data.push(v);
+        cumulative[i] += v;
+      }
+      datasets.push({
+        label: c.name,
+        data,
+        borderColor: givesEnergy
+          ? TYPE_COLORS.green
+          : TYPE_COLORS[c.energyType || "green"],
+        backgroundColor: givesEnergy
+          ? TYPE_COLORS.green + "25"
+          : TYPE_COLORS[c.energyType || "green"] + "20",
+        fill: { target: "origin" },
+        borderWidth: 1.5,
+        borderDash: givesEnergy ? [4, 3] : [],
+        pointRadius: 0,
+        tension: 0.4,
+      });
+    });
+
+    const fgColor =
+      typeof window !== "undefined"
+        ? getComputedStyle(document.documentElement)
+            .getPropertyValue("--fg")
+            .trim()
+        : "#1a1a2e";
+
+    datasets.push({
+      label: "Общая нагрузка",
+      data: [...cumulative],
+      borderColor: fgColor,
+      borderWidth: 2.5,
+      pointRadius: 0,
+      fill: false,
+      tension: 0.4,
+    });
+
+    const threshold = Math.max(0, battery - 30);
+    datasets.push({
+      label: "Порог выгорания",
+      data: new Array(steps + 1).fill(threshold),
+      borderColor: "#E24B4A",
+      borderWidth: 1.5,
+      borderDash: [6, 4],
+      pointRadius: 0,
+      fill: false,
+    });
+
+    const dangerData = cumulative.map((v: number) =>
+      v > threshold ? v : null
+    );
+    datasets.push({
+      label: "Зона опасности",
+      data: dangerData,
+      borderColor: "transparent",
+      backgroundColor: "rgba(226,75,74,0.15)",
+      fill: { target: { value: threshold } },
+      pointRadius: 0,
+      spanGaps: false,
+    });
+
+    return { labels, datasets, steps, monthTicks, startM, spanMonths };
+  }, [changes, battery]);
+
+  useEffect(() => {
+    if (!canvasRef.current) return;
+    const ctx = canvasRef.current.getContext("2d");
+    if (!ctx) return;
+
+    if (chartRef.current) chartRef.current.destroy();
+
+    const steps = chartData.steps;
+    const tickSet = new Set(chartData.monthTicks.map((t) => t.index));
+    const tickLabels = new Map(chartData.monthTicks.map((t) => [t.index, t.label]));
+    chartRef.current = new Chart(ctx, {
+      type: "line",
+      data: { labels: chartData.labels, datasets: chartData.datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: "nearest", intersect: false },
+        scales: {
+          x: {
+            ticks: {
+              callback: (_val, i) =>
+                tickSet.has(i) ? tickLabels.get(i)! : "",
+              maxTicksLimit: 15,
+              maxRotation: 45,
+              minRotation: 0,
+              font: { size: 10 },
+            },
+            grid: { display: false },
+          },
+          y: {
+            title: { display: true, text: "Затраты \u2191    \u2193 Даёт энергию" },
+            grid: {
+              color: (ctx) =>
+                ctx.tick.value === 0
+                  ? "rgba(128,128,128,0.4)"
+                  : "rgba(128,128,128,0.1)",
+              lineWidth: (ctx) => (ctx.tick.value === 0 ? 2 : 1),
+            },
+            ticks: {
+              callback: (val) => {
+                const v = val as number;
+                if (v === 0) return "0";
+                return (v > 0 ? "+" : "") + v.toFixed(0) + "%";
+              },
+            },
+          },
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              title: (items) => items[0].label,
+              label: (item) => {
+                const v = item.raw as number | null;
+                if (v == null) return "";
+                if (v > 0)
+                  return item.dataset.label + ": затраты " + v.toFixed(1) + "%";
+                if (v < 0)
+                  return (
+                    item.dataset.label +
+                    ": даёт " +
+                    Math.abs(v).toFixed(1) +
+                    "%"
+                  );
+                return item.dataset.label + ": 0%";
+              },
+            },
+          },
+        },
+      },
+    });
+
+    return () => {
+      chartRef.current?.destroy();
+      chartRef.current = null;
+    };
+  }, [chartData]);
+
+  return (
+    <div className="bg-card border border-border-c rounded-[14px] p-3 mb-3">
+      <div style={{ height: 280 }}>
+        <canvas ref={canvasRef} />
+      </div>
+    </div>
+  );
+}
+
+// ── Dispatcher Stats ──
+
+function DispatcherStats({
+  changes,
+  battery,
+}: {
+  changes: Change[];
+  battery: number;
+}) {
+  const stats = useMemo(() => {
+    const { startM, spanMonths } = getTimelineRange(changes);
+    const steps = 200;
+    const cumulative = new Array(steps + 1).fill(0);
+
+    changes.forEach((c) => {
+      const center = getChangeCenter(c);
+      const sigma = TYPE_SIGMA[c.energyType || "green"];
+      const amp = getAmplitude(c);
+      for (let i = 0; i <= steps; i++) {
+        const t = startM + (i / steps) * spanMonths;
+        cumulative[i] += bellCurve(t, center, sigma, amp);
+      }
+    });
+
+    const threshold = Math.max(0, battery - 30);
+    const peakLoad = Math.max(0, ...cumulative);
+    const peakIdx = cumulative.indexOf(peakLoad);
+
+    let peakMonth = "\u2014";
+    if (peakLoad > 0) {
+      const absMonth = startM + (peakIdx / steps) * spanMonths;
+      peakMonth = formatMonth(absMonth, true);
+    }
+
+    const overloadMonths = new Set<number>();
+    cumulative.forEach((v: number, i: number) => {
+      if (v > threshold) {
+        overloadMonths.add(Math.floor(startM + (i / steps) * spanMonths));
+      }
+    });
+
+    return {
+      total: changes.length,
+      peak: peakLoad.toFixed(1) + "%",
+      peakMonth,
+      overload: overloadMonths.size,
+      isPeakDanger: peakLoad > threshold,
+    };
+  }, [changes, battery]);
+
+  return (
+    <div className="grid grid-cols-2 gap-2 mb-4">
+      <StatCard label="Всего изменений" value={stats.total.toString()} />
+      <StatCard
+        label="Пиковая нагрузка"
+        value={stats.peak}
+        danger={stats.isPeakDanger}
+      />
+      <StatCard label="Пиковый месяц" value={stats.peakMonth} />
+      <StatCard
+        label="Месяцев перегрузки"
+        value={stats.overload.toString()}
+        danger={stats.overload > 0}
+      />
+    </div>
+  );
+}
+
+function StatCard({
+  label,
+  value,
+  danger,
+}: {
+  label: string;
+  value: string;
+  danger?: boolean;
+}) {
+  return (
+    <div className="bg-card border border-border-c rounded-xl p-3 text-center">
+      <div className="text-fg2 text-[11px]">{label}</div>
+      <div
+        className="text-xl font-bold mt-0.5"
+        style={danger ? { color: TYPE_COLORS.red } : undefined}
+      >
+        {value}
+      </div>
+    </div>
+  );
+}
+
+// ── Change Form ──
+
+function ChangeForm({
+  change,
+  onClose,
+}: {
+  change?: Change;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(change?.name ?? "");
+  const [changeType, setChangeType] = useState(change?.changeType ?? "");
+  const [energyType, setEnergyType] = useState(change?.energyType ?? "");
+  const [date, setDate] = useState(
+    change?.date ?? new Date().toISOString().split("T")[0]
+  );
+  const [cbes, setCbes] = useState<Record<CbesParamId, number>>(() =>
+    change
+      ? getCbesFromChange(change)
+      : { cortisol: 0, gps: 0, habit: 0, failure: 0, past: 0, present: 0, future: 0 }
+  );
+  const [nameError, setNameError] = useState(false);
+
+  const setCbesParam = (paramId: CbesParamId, val: number) => {
+    setCbes((prev) => ({ ...prev, [paramId]: val }));
+  };
+
+  const resistance = CBES_PARAMS.filter((p) => p.group === "resistance").reduce(
+    (s, p) => s + cbes[p.id],
+    0
+  );
+  const motivation = CBES_PARAMS.filter((p) => p.group === "motivation").reduce(
+    (s, p) => s + cbes[p.id],
+    0
+  );
+  const cbesScore = resistance + motivation;
+  const cbesPct = Math.max(0, Math.min(100, ((cbesScore + 14) / 20) * 100));
+  const cbesColor =
+    cbesScore <= -8
+      ? TYPE_COLORS.red
+      : cbesScore <= -4
+        ? TYPE_COLORS.orange
+        : cbesScore <= 0
+          ? TYPE_COLORS.yellow
+          : TYPE_COLORS.green;
+
+  const save = () => {
+    if (!name.trim()) {
+      setNameError(true);
+      return;
+    }
+
+    const cbesFields = {
+      cbesCortisol: cbes.cortisol,
+      cbesGps: cbes.gps,
+      cbesHabit: cbes.habit,
+      cbesFailure: cbes.failure,
+      cbesPast: cbes.past,
+      cbesPresent: cbes.present,
+      cbesFuture: cbes.future,
+    };
+
+    if (change) {
+      db.transact(
+        db.tx.changes[change.id].update({
+          name: name.trim(),
+          changeType,
+          energyType: energyType || "green",
+          date,
+          ...cbesFields,
+        })
+      );
+    } else {
+      db.transact(
+        db.tx.changes[id()].update({
+          name: name.trim(),
+          changeType,
+          energyType: energyType || "green",
+          date,
+          ...cbesFields,
+          createdAt: Date.now(),
+        })
+      );
+    }
+    onClose();
+  };
+
+  const deleteChange = () => {
+    if (change) {
+      db.transact(db.tx.changes[change.id].delete());
+      onClose();
+    }
+  };
+
+  return (
+    <div className="max-w-[480px] mx-auto px-4 pb-20 min-h-screen bg-bg">
+      {/* Header */}
+      <div className="py-4 flex items-center gap-3">
+        <button
+          onClick={onClose}
+          className="w-9 h-9 rounded-full bg-bg2 border-none text-fg flex items-center justify-center cursor-pointer shrink-0 hover:opacity-70"
+        >
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+        </button>
+        <h1 className="text-[28px] font-bold tracking-tight">
+          {change ? "Редактировать" : "Новое изменение"}
+        </h1>
+      </div>
+
+      {/* Name */}
+      <div className="mb-5">
+        <label className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-2 block">
+          Название
+        </label>
+        <input
+          type="text"
+          value={name}
+          onChange={(e) => {
+            setName(e.target.value);
+            setNameError(false);
+          }}
+          placeholder="Например: Новая работа"
+          className="w-full py-3.5 px-4 rounded-xl border bg-bg2 text-fg text-base outline-none transition-colors"
+          style={{ borderColor: nameError ? TYPE_COLORS.red : "var(--border)" }}
+        />
+      </div>
+
+      {/* Change Type */}
+      <div className="mb-5">
+        <label className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-2 block">
+          Тип изменения
+        </label>
+        {[
+          {
+            value: "stress",
+            title: "Стресс, хочу чтобы не было",
+            desc: "Изменение вызвано стрессом, хочу от него избавиться",
+          },
+          {
+            value: "prevent",
+            title: "Будет хуже если не",
+            desc: "Если не сделать, ситуация ухудшится",
+          },
+          {
+            value: "improve",
+            title: "Хочу лучше",
+            desc: "Стремлюсь к улучшению, рост и развитие",
+          },
+        ].map((opt) => (
+          <label
+            key={opt.value}
+            className="option-card block py-3.5 px-4 rounded-xl border-[1.5px] mb-2 cursor-pointer transition-all"
+            style={{
+              borderColor:
+                changeType === opt.value ? "var(--accent)" : "var(--border)",
+              background:
+                changeType === opt.value
+                  ? "var(--accent-light)"
+                  : "var(--card)",
+            }}
+          >
+            <input
+              type="radio"
+              name="change-type"
+              value={opt.value}
+              checked={changeType === opt.value}
+              onChange={() => setChangeType(opt.value)}
+            />
+            <div className="text-[15px] font-medium">{opt.title}</div>
+            <div className="text-xs text-fg2 mt-0.5">{opt.desc}</div>
+          </label>
+        ))}
+      </div>
+
+      {/* Energy Type */}
+      <div className="mb-5">
+        <label className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-2 block">
+          Энергоёмкость изменения
+        </label>
+        {(
+          [
+            {
+              value: "red",
+              title: "Долгий крутой подъём",
+              desc: "~12 месяцев, высокая энергозатратность",
+            },
+            {
+              value: "orange",
+              title: "Быстрый крутой подъём",
+              desc: "~3 месяца, интенсивно",
+            },
+            {
+              value: "yellow",
+              title: "Долгий пологий подъём",
+              desc: "~12 месяцев, умеренная нагрузка",
+            },
+            {
+              value: "green",
+              title: "Лежачий полицейский",
+              desc: "~1 месяц, быстро проходит",
+            },
+          ] as const
+        ).map((opt) => (
+          <label
+            key={opt.value}
+            className="option-card block py-3.5 px-4 rounded-xl border-[1.5px] mb-2 cursor-pointer transition-all"
+            style={{
+              borderColor:
+                energyType === opt.value ? "var(--accent)" : "var(--border)",
+              background:
+                energyType === opt.value
+                  ? "var(--accent-light)"
+                  : "var(--card)",
+            }}
+          >
+            <input
+              type="radio"
+              name="energy-type"
+              value={opt.value}
+              checked={energyType === opt.value}
+              onChange={() => setEnergyType(opt.value)}
+            />
+            <div className="flex items-center gap-2">
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={{ background: TYPE_COLORS[opt.value] }}
+              />
+              <div>
+                <div className="text-[15px] font-medium">{opt.title}</div>
+                <div className="text-xs text-fg2 mt-0.5">{opt.desc}</div>
+              </div>
+            </div>
+          </label>
+        ))}
+      </div>
+
+      {/* Date */}
+      <div className="mb-5">
+        <label className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-2 block">
+          Когда произошло изменение
+        </label>
+        <input
+          type="date"
+          value={date}
+          onChange={(e) => setDate(e.target.value)}
+          className="w-full py-3.5 px-4 rounded-xl border border-border-c bg-bg2 text-fg text-base outline-none"
+        />
+      </div>
+
+      {/* CBES Assessment */}
+      <div className="mb-5">
+        <label className="text-[13px] font-semibold text-fg2 uppercase tracking-wide mb-2 block">
+          Оценка по шкале CBES
+        </label>
+        <div className="text-fg2 text-[13px] mb-4">
+          Оцените как это изменение влияет на вас по каждому параметру
+        </div>
+
+        {(
+          [
+            { key: "resistance" as const, label: "Сопротивление", color: "#E24B4A" },
+            { key: "motivation" as const, label: "Мотивация", color: "#1D9E75" },
+          ] as const
+        ).map((group) => (
+          <div key={group.key} className="mb-5">
+            <div className="text-sm font-semibold mb-3 flex items-center gap-1.5">
+              <span
+                className="w-2 h-2 rounded-full inline-block"
+                style={{ background: group.color }}
+              />
+              {group.label}
+            </div>
+            {CBES_PARAMS.filter((p) => p.group === group.key).map((param) => (
+              <div key={param.id} className="mb-6">
+                <div className="flex justify-between text-sm font-medium mb-1.5">
+                  <span>{param.name}</span>
+                </div>
+                <div className="text-xs text-fg2 mb-2">{param.desc}</div>
+                <div className="flex flex-col gap-1">
+                  {param.options.map(([val, label]) => (
+                    <label
+                      key={val}
+                      className="flex items-center gap-2.5 py-2.5 px-3 rounded-[10px] cursor-pointer text-sm transition-colors"
+                      style={{
+                        background:
+                          cbes[param.id] === val
+                            ? "var(--accent-light)"
+                            : undefined,
+                      }}
+                    >
+                      <input
+                        type="radio"
+                        name={`cbes-${param.id}`}
+                        value={val}
+                        checked={cbes[param.id] === val}
+                        onChange={() => setCbesParam(param.id, val)}
+                        className="w-[18px] h-[18px]"
+                        style={{ accentColor: "var(--accent)" }}
+                      />
+                      <span>
+                        {val > 0 ? "+" : ""}
+                        {val}: {label}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ))}
+
+        {/* CBES Summary */}
+        <div className="bg-card border border-border-c rounded-xl p-4 mt-4">
+          <div className="flex justify-between items-center">
+            <div>
+              <div className="text-fg2 text-xs">Сопротивление</div>
+              <div className="text-lg font-bold">{resistance}</div>
+            </div>
+            <div>
+              <div className="text-fg2 text-xs">Мотивация</div>
+              <div className="text-lg font-bold">{motivation}</div>
+            </div>
+            <div>
+              <div className="text-fg2 text-xs">CBES</div>
+              <div className="text-lg font-bold">{cbesScore}</div>
+            </div>
+            <div
+              className="w-3 h-3 rounded-full"
+              style={{ background: cbesColor }}
+            />
+          </div>
+          <div className="h-2 rounded bg-bg2 overflow-hidden mt-3">
+            <div
+              className="h-full rounded transition-all"
+              style={{ width: `${cbesPct}%`, background: cbesColor }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Actions */}
+      <div className="pb-6">
+        <button
+          onClick={save}
+          className="w-full p-4 rounded-[14px] border-none bg-accent text-white text-base font-semibold cursor-pointer transition-opacity hover:opacity-90"
+        >
+          {change ? "Обновить" : "Сохранить"}
+        </button>
+        {change && (
+          <button
+            onClick={deleteChange}
+            className="w-full p-3.5 rounded-[14px] border-none bg-transparent text-red text-[15px] font-medium cursor-pointer mt-2"
+          >
+            Удалить изменение
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Placeholder Screen ──
+
+function PlaceholderScreen({
+  title,
+  icon,
+  sub,
+}: {
+  title: string;
+  icon: string;
+  sub: string;
+}) {
+  return (
+    <>
+      <div className="py-4 flex items-center gap-3">
+        <h1 className="text-[28px] font-bold tracking-tight">{title}</h1>
+      </div>
+      <div className="flex flex-col items-center justify-center text-center pt-[40vh]">
+        <div
+          className="text-5xl mb-4 opacity-30"
+          dangerouslySetInnerHTML={{ __html: icon }}
+        />
+        <div className="text-lg font-semibold text-fg2 mb-1">Скоро здесь</div>
+        <div className="text-sm text-fg2 opacity-60">{sub}</div>
+      </div>
+    </>
+  );
+}
+
+// ── Bottom Navigation ──
+
+function BottomNav({
+  active,
+  onNavigate,
+}: {
+  active: Tab;
+  onNavigate: (tab: Tab) => void;
+}) {
+  const tabs: { id: Tab; label: string; icon: React.ReactNode }[] = [
+    {
+      id: "checkin",
+      label: "Check in",
+      icon: (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="w-6 h-6"
+        >
+          <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+          <polyline points="22 4 12 14.01 9 11.01" />
+        </svg>
+      ),
+    },
+    {
+      id: "tools",
+      label: "Tools",
+      icon: (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="w-6 h-6"
+        >
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+        </svg>
+      ),
+    },
+    {
+      id: "friends",
+      label: "Friends",
+      icon: (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="w-6 h-6"
+        >
+          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+        </svg>
+      ),
+    },
+    {
+      id: "analyze",
+      label: "Analyze",
+      icon: (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="w-6 h-6"
+        >
+          <line x1="18" y1="20" x2="18" y2="10" />
+          <line x1="12" y1="20" x2="12" y2="4" />
+          <line x1="6" y1="20" x2="6" y2="14" />
+        </svg>
+      ),
+    },
+  ];
+
+  return (
+    <nav className="fixed bottom-0 left-0 right-0 bg-card border-t border-border-c flex justify-around py-2 z-50" style={{ paddingBottom: "max(8px, env(safe-area-inset-bottom))" }}>
+      {tabs.map((tab) => (
+        <button
+          key={tab.id}
+          onClick={() => onNavigate(tab.id)}
+          className="flex flex-col items-center gap-0.5 py-1 px-3 border-none bg-transparent text-[10px] cursor-pointer transition-colors"
+          style={{ color: active === tab.id ? "var(--accent)" : "var(--fg2)" }}
+        >
+          {tab.icon}
+          <span>{tab.label}</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
